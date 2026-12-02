@@ -79,15 +79,19 @@ def publish(payload: dict) -> None:
         log.info("mqtt alert publish failed: %s", exc)
 
 
-def poll_node(n: dict, with_info: bool) -> None:
+def poll_node(n: dict, with_info: bool) -> bool:
     try:
-        _poll_node(n, with_info)
+        return _poll_node(n, with_info)
     except Exception as exc:  # a malformed agent reply must not kill the poll thread
         log.exception("poll of node %s failed", n.get("id"))
-        db.ex("UPDATE nodes SET last_error=? WHERE id=?", f"{type(exc).__name__}: {exc}"[:500], n["id"])
+        # Match ip/port so a poll started before Edit connection cannot write a stale error
+        # onto the address the user just saved.
+        db.ex("UPDATE nodes SET last_error=? WHERE id=? AND ip=? AND port=?",
+              f"{type(exc).__name__}: {exc}"[:500], n["id"], n["ip"], n["port"])
+        return False
 
 
-def _poll_node(n: dict, with_info: bool) -> None:
+def _poll_node(n: dict, with_info: bool) -> bool:
     now = time.time()
     try:
         pods = agents.call(n, "GET", "/api/pods", timeout=15)
@@ -95,19 +99,24 @@ def _poll_node(n: dict, with_info: bool) -> None:
         if not isinstance(pods, dict) or (info is not None and not isinstance(info, dict)):
             raise agents.AgentError(f"{n['name']}: unexpected reply from agent")
     except agents.AgentError as exc:
-        db.ex("UPDATE nodes SET status=CASE WHEN ?-last_seen > ? THEN 'offline' ELSE status END, last_error=? WHERE id=?",
-              now, OFFLINE_AFTER, str(exc), n["id"])
+        db.ex("UPDATE nodes SET status=CASE WHEN ?-last_seen > ? THEN 'offline' ELSE status END, last_error=? "
+              "WHERE id=? AND ip=? AND port=?",
+              now, OFFLINE_AFTER, str(exc)[:500], n["id"], n["ip"], n["port"])
         if now - (n["last_seen"] or 0) > OFFLINE_AFTER and n["last_seen"]:
             raise_alert(f"node:{n['id']}", f"node {n['name']} ({n['ip']}) unreachable: {exc}")
-        return
+        return False
     except Exception as exc:
-        db.ex("UPDATE nodes SET last_error=? WHERE id=?", str(exc), n["id"])
-        return
-    db.ex("UPDATE nodes SET status='online', last_seen=?, last_error='', pods_json=? WHERE id=?",
-          now, json.dumps(pods.get("pods", [])), n["id"])
+        db.ex("UPDATE nodes SET last_error=? WHERE id=? AND ip=? AND port=?",
+              str(exc)[:500], n["id"], n["ip"], n["port"])
+        return False
+    db.ex("UPDATE nodes SET status='online', last_seen=?, last_error='', pods_json=? WHERE id=? AND ip=? AND port=?",
+          now, json.dumps(pods.get("pods", [])), n["id"], n["ip"], n["port"])
+    if not db.one("SELECT 1 AS x FROM nodes WHERE id=? AND ip=? AND port=?", n["id"], n["ip"], n["port"]):
+        return False
     clear_alert(f"node:{n['id']}")
     if info:
-        db.ex("UPDATE nodes SET info_json=? WHERE id=?", json.dumps(info), n["id"])
+        db.ex("UPDATE nodes SET info_json=? WHERE id=? AND ip=? AND port=?",
+              json.dumps(info), n["id"], n["ip"], n["port"])
         skew = abs(info.get("time", now) - now)
         if skew > settings.sm_clock_skew_sec:
             raise_alert(f"skew:{n['id']}", f"node {n['name']} clock differs by {skew:.1f}s (check NTP)")
@@ -127,6 +136,7 @@ def _poll_node(n: dict, with_info: bool) -> None:
                              f"{(p.get('health_output') or '')[:200]}")
         else:
             clear_alert(key)
+    return True
 
 
 def poll_once() -> None:

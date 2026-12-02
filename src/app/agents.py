@@ -5,6 +5,7 @@ agents' certificates) or SM_AGENT_TLS_VERIFY (system CAs); plain-http fallback o
 """
 from __future__ import annotations
 
+import time
 from typing import Any, Optional, Union
 
 import httpx
@@ -69,7 +70,7 @@ def call(n: dict, method: str, path: str, json: Any = None, timeout: float = 60,
             r = httpx.request(method, url, json=json, timeout=timeout, verify=_verify(),
                               headers={"Authorization": f"Bearer {tok}"})
         except httpx.ConnectError as exc:
-            last = f"{n['ip']}:{n['port']} unreachable ({exc})"
+            last = _unreachable(n, exc)
             continue
         except httpx.HTTPError as exc:
             if scheme == "https" and _tls_error(exc):
@@ -87,7 +88,83 @@ def call(n: dict, method: str, path: str, json: Any = None, timeout: float = 60,
             return r.json()
         except ValueError:
             raise AgentError(f"{n['name']} ({n['ip']}): invalid JSON reply for {path}", 502)
-    raise AgentError(last or f"{n['ip']}:{n['port']} unreachable")
+    raise AgentError(last or _unreachable(n))
+
+
+_LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+_lb_cache: dict[tuple[int, str], tuple[float, bool]] = {}
+
+
+def _why(exc: Exception | None) -> str:
+    if exc is None:
+        return "Software Manager could not open a connection"
+    text = str(exc).lower()
+    if any(s in text for s in ("113", "network is unreachable", "host is unreachable", "no route to host")):
+        return "that address is not reachable from Software Manager"
+    if "refused" in text or "10061" in text:
+        return "nothing is accepting connections there"
+    if "timed out" in text or "timeout" in text or "10060" in text:
+        return "the connection timed out"
+    return "Software Manager could not open a connection"
+
+
+def same_agent_on_loopback(n: dict, timeout: float = 2) -> bool:
+    """True when this node's token is accepted by sm-agent on 127.0.0.1.
+
+    A LAN address can be unreachable from the manager container (Docker host networking) while
+    the same agent answers on loopback. /api/info checks the token so a different node is not blamed.
+    """
+    ip = (n.get("ip") or "").strip()
+    if ip in _LOOPBACK:
+        return False
+    try:
+        port = int(n.get("port") or 0)
+        tok = decrypt(n["token_enc"])
+    except Exception:
+        return False
+    if port <= 0 or port > 65535 or not tok:
+        return False
+    key = (port, tok)
+    now = time.time()
+    hit = _lb_cache.get(key)
+    if hit and now - hit[0] < 20:
+        return hit[1]
+    ok = False
+    for scheme in _schemes():
+        try:
+            r = httpx.get(
+                f"{scheme}://127.0.0.1:{port}/api/info",
+                timeout=timeout,
+                verify=False,
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            if r.status_code == 200:
+                ok = True
+                break
+        except httpx.HTTPError:
+            continue
+    _lb_cache[key] = (now, ok)
+    return ok
+
+
+def _unreachable(n: dict, exc: Exception | None = None) -> str:
+    """Plain-language reason a node call failed, plus a same-PC loopback hint when we can prove it."""
+    ip = (n.get("ip") or "").strip()
+    port = n.get("port")
+    why = _why(exc)
+    if ip in _LOOPBACK:
+        return f"Cannot reach the agent at {ip}:{port} ({why}). Check that sm-agent is running."
+    if same_agent_on_loopback(n):
+        return (
+            f"Cannot reach the agent at {ip}:{port} ({why}). "
+            f"This agent's token is accepted on 127.0.0.1:{port}. "
+            f"Open Nodes, choose Edit connection, set the IP to 127.0.0.1, and Save. "
+            f"Do not add a second node for this PC."
+        )
+    return (
+        f"Cannot reach the agent at {ip}:{port} ({why}). "
+        f"If Software Manager and the agent are on the same PC, choose Edit connection and set the IP to 127.0.0.1."
+    )
 
 
 def stream(n: dict, path: str, dest, timeout: float = 3600) -> int:
@@ -108,14 +185,14 @@ def stream(n: dict, path: str, dest, timeout: float = 3600) -> int:
                     total += len(chunk)
             return total
         except httpx.ConnectError as exc:
-            last = f"{n['ip']}:{n['port']} unreachable ({exc})"
+            last = _unreachable(n, exc)
             continue
         except httpx.HTTPError as exc:
             if scheme == "https" and total == 0 and _tls_error(exc):
                 last = f"{n['ip']}:{n['port']} TLS error ({exc})"
                 continue
             raise AgentError(f"{n['name']}: {exc}")
-    raise AgentError(last or f"{n['ip']}:{n['port']} unreachable")
+    raise AgentError(last or _unreachable(n))
 
 
 def health(n: dict, timeout: float = 5) -> bool:

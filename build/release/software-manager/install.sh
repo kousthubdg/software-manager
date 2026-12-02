@@ -26,7 +26,7 @@ fi
 
 # Load docker image from tar
 echo "Loading image from tar: software-manager.tar"
-docker load -i software-manager.tar
+docker load -i software-manager.tar || exit 1
 
 # Ensure env path
 echo "Creating env path folder: $HOME/AlarmCenter/software-manager"
@@ -50,6 +50,6 @@ docker run -d \
   --mount type=bind,source=/mnt,target=/mnt,readonly \
   --user=$(id -u):$(id -g) \
   --name software-manager \
-  software-manager:1.0.0
+  software-manager:1.0.0 || exit 1
 
 echo "✅ software-manager started (port 2999). Env: $HOME/AlarmCenter/software-manager/.env"

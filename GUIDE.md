@@ -14,9 +14,9 @@ Related: `plan.md` (design and code map), `test.md` (how it is tested).
 | Piece | Where | Port | What it does |
 |---|---|---|---|
 | Service folders | `<services root>/<service>/` | – | each service: `build/` + `src/`, own image, own release |
-| Docker registry | `docker-registry` | 5000 | holds the built images (`<registry>/<service>:<version>`) |
+| Docker registry | `docker-registry` | 5000 | holds the built images (`<registry>/<service>:<version>`). **Office / build PC only** — not on each branch |
 | Release path | `SM_RELEASE_SOURCE` (e.g. `/mnt/releases`) | – | engineers drop releases here; **Software Manager only reads it** |
-| Software Manager | `software-manager` | 2999 | web UI + API: Release Uploader, store, prerequisites packages, nodes, deployments |
+| Software Manager | `software-manager` | 2999 | web UI + API: Release Uploader, store, prerequisites packages, nodes, deployments. **Office** uploads + catalog; **branch** installs and runs pods |
 | sm-agent | every node | 2997 | runs the pods (docker compose) on that node |
 | sm-logger | manager node | 2998 | collects logs from agents |
 
@@ -25,10 +25,24 @@ Software Manager keeps its own data under `$HOME/AlarmCenter/software-manager/da
 
 | Folder | Env | Contents |
 |---|---|---|
-| `state/` | `SM_STATE_DIR` | SQLite DB, initial admin password, secrets |
+| `state/` | `SM_STATE_DIR` | SQLite DB, initial admin password, secrets (**local to that site** — office and each branch have their own) |
 | `releases/<version>/` | `SM_RELEASE_STORE` | stored releases: `manifest.yml`, `resolved.json`, `<service>/image.tar`, `<service>/scripts.tar` |
 | `bundles/` | `SM_BUNDLE_DIR` | prerequisites packages built from the UI |
-| `import/` | `SM_IMPORT_DIR` | releases handed over by `prereq.sh`; imported at start-up |
+| `import/` | `SM_IMPORT_DIR` | releases handed over by `prereq.sh` or catalog download; imported at start-up |
+
+### 1a. Office PC vs branch PC (final topology)
+
+This product is designed to stay free to host: **your office PC** is the private catalog and registry. Branches do not need Netlify, Vercel, or a public cloud manager.
+
+| Role | Machine | Runs | Job |
+|---|---|---|---|
+| **Office** | Build / office PC (always-on when branches download) | `docker-registry` `:5000` + Software Manager `:2999` | Build images, upload releases, publish the **Release catalog**, build USB packages |
+| **Branch** | Site manager node (+ other nodes) | Software Manager `:2999`, sm-agent `:2997`, sm-logger `:2998`, platform pods | First install from USB; later get releases via catalog (LAN/VPN) or small USB; **Install / Update / Start / Stop / Restart / Rollback** |
+
+- Identity for catalog access is a **branch key** (secret from the office Settings). Do **not** use MAC address as the only identity.
+- Branches behind NAT connect **out** to the office (`:2999`). The office does not dial into the branch. Same LAN → office LAN IP. Remote → WireGuard / Tailscale (or similar) to the office.
+- Agents load **image tars** from the branch Software Manager. Do **not** run `registry:2` on every branch.
+- Start/Stop stay on the **branch** Deployment page even if the office PC is offline.
 
 ---
 
@@ -195,6 +209,8 @@ by a re-upload – see section 9.
 
 ## 6. Build the prerequisites package (for a branch / offline site)
 
+Use a **full** prerequisites package for the **first** install of Software Manager on a branch (or to repair a broken manager). For later versions when SM is already installed, prefer section 7a (catalog) or a **small** package / copy of only `releases/<new-ver>/` (section 9) — do not rebuild the full multi‑GB kit every time.
+
 Release page → card **Prerequisites package**:
 
 1. Pick the prerequisites installer version (from `pre_requisite_installer/` in the release path).
@@ -236,15 +252,26 @@ node **token** at the end – keep it for the next step.
 
 ## 7a. New releases reach the branches automatically (office → branch)
 
-Do this once; afterwards every release you upload at the office shows up at every branch by itself.
+Do this once per branch after Software Manager is installed. Afterwards every release you upload
+at the **office PC** can download to that branch by itself (when the office is reachable).
 
-**At the office Software Manager** (where you upload releases):
+**Catalog URL vs registry:** the branch Settings field is the **office Software Manager address**
+(`https://<office-ip>:2999`). That is the **catalog** (lists versions and serves image tars). It is
+**not** the Docker registry URL (`:5000`). Branches normally never talk to `:5000`; they get
+`image.tar` files through the catalog (or USB).
+
+**At the office Software Manager** (this machine — where you upload releases):
 
 1. **Settings → Release catalog → Turn on publishing (generate branch key)**.
 2. Copy the **branch key** shown (it is shown only once; *Generate new branch key* replaces it,
-   *Turn off publishing* stops it).
-3. The office manager port (2999) must be reachable from the branches (VPN, office firewall rule
-   or port forward). Branches only connect *to* the office, never the other way round.
+   *Turn off publishing* stops it). Prefer **one key per branch** (generate, give to that site, keep
+   a note offline; generating a new key invalidates the previous one for everyone using it).
+3. Make port **2999** reachable from the branch:
+   - same LAN → office LAN IP;
+   - remote branch → WireGuard / Tailscale (or similar) to the office PC;
+   - leave the office PC **on** when downloads should run.
+   Branches only connect *to* the office, never the other way round. Do not rely on Netlify/Vercel
+   or a public “lifelong free” host for this manager.
 
 **At each branch Software Manager**:
 
@@ -264,7 +291,7 @@ Do this once; afterwards every release you upload at the office shows up at ever
 3. Installing / updating stays a manual click on the **Deployment** page.
 
 Set `SM_CENTRAL_AUTO_DOWNLOAD=false` to only list them; then use **Download** on each row.
-Branches without any connection still use the USB package (sections 6 and 7).
+Branches without any connection still use USB (sections 6, 7 and 9).
 
 ---
 
@@ -290,11 +317,19 @@ Branches without any connection still use the USB package (sections 6 and 7).
 1. Bump `version` in the changed services' `buildConfig.yml`, build (option 4), push (option 5),
    scripts tar (option 6).
 2. New folder `<release path>/V1.0.1/` with the YML and scripts tars (section 3).
-3. Release Uploader → pick `V1.0.1` → Upload.
-4. Branches connected to the office (section 7a) download `1.0.1` by themselves – just
-   Deployment → select `1.0.1` → Update there. Branches without a connection: build a new prerequisites
-   package with `1.0.1` ticked, run `prereq.sh --manager` again on the manager node (it only
-   hands over the releases and restarts the manager if nothing else changed), then Update.
+3. Release Uploader → pick `V1.0.1` → Upload (office).
+4. Get `1.0.1` onto the branch, then Deployment → select `1.0.1` → **Update** (DB backup first;
+   failed health on a changed pod rolls back when versions differ).
+
+**How the branch gets `1.0.1` (Software Manager already installed):**
+
+| Path | What to do |
+|---|---|
+| **Online catalog** (section 7a) | Branch polls / **Check now** → version shows `downloaded` → Update |
+| **Small USB / disk** | Office: build a prerequisites package with **only** `1.0.1` ticked, **or** copy the office `releases/1.0.1/` folder onto USB. On the branch manager node, unpack so those files land under `SM_IMPORT_DIR` (or run `prereq.sh --manager` only to hand over releases — it does not reinstall the whole platform if SM is already there). Restart/import → `downloaded` → Update |
+| **Full prereq kit again** | Only if the branch manager is missing or broken (section 6 + 7) |
+
+Do **not** require a full multi‑GB first-install USB for every later release when SM is healthy.
 
 **Same version changed (re-upload)**: push the image with the same tag (option 5) and/or edit the YML
 in the same folder, then **Re-upload** it (section 5). Each deployment on that version then shows
@@ -303,8 +338,7 @@ pods are touched: changed pods get the new image (the agent compares the image I
 tag is loaded), added pods need a node in the dialog, removed pods are taken down. The database is
 backed up first; because the tag is the same, a changed pod that fails is not rolled back
 automatically (added pods are removed again). Branches get the re-upload as *update* (section 7a)
-and then show the same **Apply changes**. Branches without a connection: build a new
-prerequisites package with the version ticked and run `prereq.sh --manager` again.
+and then show the same **Apply changes**. Offline branches: same small USB / import path as above.
 
 ---
 
@@ -316,8 +350,8 @@ prerequisites package with the version ticked and run `prereq.sh --manager` agai
 | `scan_failed`: image not found | image pushed (option 5)? tag = `image_ver`? registry settings in Settings |
 | `scan_failed`: scripts tar | template name, exactly one service, `{{container_name}}` |
 | Release not shown at site after prereq | manager log: `import` lines; leftover folder in `SM_IMPORT_DIR` = skipped/failed (reason in log) |
-| Branch: "the office refused the branch key" | key generated again at the office? enter the new key in Settings → Release catalog |
-| Branch: office not reachable | office address/port, VPN / firewall; `curl -k https://<office>:2999/health` from the branch |
+| Branch: "the office refused the branch key" | office generated a new key? paste the current key in Settings → Release catalog (one key per branch preferred; not MAC) |
+| Branch: office not reachable | catalog URL is `:2999` (not registry `:5000`); LAN IP or WireGuard/Tailscale; office PC on; firewall; `curl -k https://<office>:2999/health` from the branch |
 | Branch: release *conflict* | that version number exists here with other content; delete it here (if not deployed) and Download |
 | Node offline | agent running (`docker ps`), port 2997 open, token matches |
 | Pod not starting | Logs page → pod log; `docker logs <container>` on the node |

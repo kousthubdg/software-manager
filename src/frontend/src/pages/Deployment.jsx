@@ -4,9 +4,60 @@ import {
 } from 'lucide-react'
 import { api, can } from '../api.js'
 import {
-  Badge, Card, Empty, Field, Menu, Modal, Msg, PageHeader, Pager, Progress, confirmDialog, fmtBytes, fmtTime, toast,
-  useAction, usePoll,
+  Badge, Callout, Card, Empty, Field, Menu, Modal, Msg, PageHeader, Pager, Progress, confirmDialog, fmtBytes, fmtTime,
+  navigate, toast, useAction, usePoll,
 } from '../ui.jsx'
+
+const UNREACHABLE = /unreachable|connection refused|timed out|cannot reach|connecterror|host is unreachable|winerror 10061|winerror 10060|all connection attempts failed|no connection could be made/i
+
+function looksUnreachable(text) {
+  return UNREACHABLE.test(text || '')
+}
+
+function niceKind(kind) {
+  const s = String(kind || 'Task').replace(/_/g, ' ')
+  return s.charAt(0).toUpperCase() + s.slice(1)
+}
+
+function placedPods(pods) {
+  return (pods || []).filter((p) => p.node_id)
+}
+
+function shownDeployment(d) {
+  if (!d?.name || d.state === 'deleted') return false
+  if (d.state === 'deleting' && !d.busy_job) {
+    const alive = placedPods(d.pods).some((p) => p.status?.state && !['missing', 'dead'].includes(p.status.state))
+    if (!alive) return false
+  }
+  return true
+}
+
+function failureLine(job) {
+  if (!job || job.status !== 'failed') return ''
+  const step = (job.steps || []).find((s) => s.status === 'failed')
+  if (!step || looksUnreachable(step.output)) return ''
+  const line = String(step.output || '').split('\n').map((s) => s.trim()).find((l) => l && !l.startsWith('Traceback') && !/^File "/.test(l))
+  const clean = (line || 'did not finish').replace(/^(agents\.)?AgentError:\s*/i, '').replace(/\s+/g, ' ')
+  const where = [step.pod, step.node_name].filter(Boolean).join(' on ')
+  const text = where ? `${where}: ${clean}` : clean
+  return text.length > 280 ? `${text.slice(0, 278)}…` : text
+}
+
+function StepNote({ text }) {
+  if (!text) return <span className="muted">—</span>
+  if (looksUnreachable(text)) return <span>Could not reach the node.</span>
+  const raw = String(text).trim()
+  const line = raw.split('\n').map((s) => s.trim()).find(Boolean) || raw
+  const short = line.length > 110 ? `${line.slice(0, 108)}…` : line
+  const heavy = raw.length > 140 || /traceback|docker|compose|containerd|httpx|exception|oci runtime/i.test(raw)
+  if (!heavy) return <span className="wrap-text">{short}</span>
+  return (
+    <details className="step-more">
+      <summary>{short}</summary>
+      <pre className="pre">{raw}</pre>
+    </details>
+  )
+}
 
 // ------------------------------------------------------------------------------------------- map editor
 
@@ -169,38 +220,53 @@ export function JobModal({ id, onClose }) {
   const [busy, run] = useAction()
   const canResume = job && ['failed', 'interrupted'].includes(job.status) && can('operator') &&
     !job.steps.some((s) => String(s.id).startsWith('c'))
+  const offline = job?.status === 'failed' && looksUnreachable([job.log, ...(job.steps || []).map((s) => s.output)].filter(Boolean).join('\n'))
+  const failed = job ? failureLine(job) : ''
+  const running = job && (job.status === 'running' || job.status === 'queued')
   return (
-    <Modal title={job ? `Job #${job.id} · ${job.kind}` : 'Job'} onClose={onClose} wide
+    <Modal title={job ? niceKind(job.kind) : 'Task'} onClose={onClose} wide
       footer={<>
         {canResume && <button className="primary" disabled={busy}
-          onClick={() => run(async () => { await api(`/api/jobs/${id}/resume`, { method: 'POST' }); reload() })}>Resume from failed step</button>}
-        <button onClick={onClose}>Close</button>
+          onClick={() => run(async () => { await api(`/api/jobs/${id}/resume`, { method: 'POST' }); reload() })}>Try again</button>}
+        <button onClick={onClose}>{running ? 'Hide (keeps running)' : 'Close'}</button>
       </>}>
       {!job ? <Empty>Loading…</Empty> : (
         <>
+          {running && (
+            <Msg info="This runs on the server. Switching browser tabs or closing this window does not stop it — open the job again from the Jobs list." />
+          )}
+          {offline && (
+            <Callout>
+              Node offline — fix IP in <a href="/dashboard/nodes" onClick={(e) => { e.preventDefault(); navigate('/dashboard/nodes') }}>Nodes</a> (use 127.0.0.1 on this PC)
+            </Callout>
+          )}
+          {failed && <Msg error={failed} />}
           <div className="row gap center wrap">
             <Badge value={job.status} />
             <div style={{ width: 220 }}><Progress done={job.progress.done} total={job.progress.total} label={`${job.progress.done}/${job.progress.total} steps`} /></div>
-            <span className="muted small">by {job.created_by} · {fmtTime(job.created_at)}</span>
+            <span className="muted small">#{job.id} · {job.created_by} · {fmtTime(job.created_at)}</span>
           </div>
           <div style={{ overflowX: 'auto' }}>
             <table className="tbl compact">
-              <thead><tr><th>#</th><th>Step</th><th>Pod / node</th><th>Status</th><th>Output</th></tr></thead>
+              <thead><tr><th>Step</th><th>Where</th><th>Status</th><th>What happened</th></tr></thead>
               <tbody>
                 {job.steps.map((s) => (
                   <tr key={s.id}>
-                    <td className="num muted">{s.id}</td><td>{s.kind}</td><td>{s.pod || s.node_name || ''}</td>
+                    <td>{niceKind(s.kind)}</td>
+                    <td>{s.pod || s.node_name || '—'}</td>
                     <td><Badge value={s.status === 'ok' ? 'succeeded' : s.status} /></td>
-                    <td className="wrap-text small">{s.output}</td>
+                    <td className="small"><StepNote text={s.output} /></td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
-          <details open={job.status === 'failed'}>
-            <summary>Job log</summary>
-            <pre className="pre">{job.log}</pre>
-          </details>
+          {job.log && (
+            <details>
+              <summary>Technical log</summary>
+              <pre className="pre">{job.log}</pre>
+            </details>
+          )}
         </>
       )}
     </Modal>
@@ -211,14 +277,14 @@ function Jobs({ depId }) {
   const [jobs] = usePoll(() => api(`/api/jobs?deployment_id=${depId}&limit=50`), 3000, [depId])
   const [open, setOpen] = useState(null)
   return (
-    <Card flush title="Jobs" description="Every action runs as a job. Click one for its steps and log.">
+    <Card flush title="Jobs">
       {!jobs?.length ? <Empty>{jobs ? 'No jobs yet.' : 'Loading…'}</Empty> : (
         <Pager rows={jobs} size={8}>{(rows) => (
           <table className="tbl hover compact">
-            <thead><tr><th>#</th><th>Kind</th><th>Status</th><th>Progress</th><th>By</th><th>Started</th></tr></thead>
+            <thead><tr><th>#</th><th>Action</th><th>Status</th><th>Progress</th><th>By</th><th>Started</th></tr></thead>
             <tbody>{rows.map((j) => (
               <tr key={j.id} onClick={() => setOpen(j.id)} tabIndex={0} onKeyDown={(e) => e.key === 'Enter' && setOpen(j.id)}>
-                <td className="num muted">{j.id}</td><td>{j.kind}</td><td><Badge value={j.status} /></td>
+                <td className="num muted">{j.id}</td><td>{niceKind(j.kind)}</td><td><Badge value={j.status} /></td>
                 <td className="num">{j.progress.done}/{j.progress.total}</td><td>{j.created_by}</td><td>{fmtTime(j.started_at || j.created_at)}</td>
               </tr>
             ))}</tbody>
@@ -463,6 +529,17 @@ function DeploymentDetail({ id, onBack }) {
   const [modal, setModal] = useState(null)
   const [job, setJob] = useState(null)
   const [busy, run] = useAction()
+  useEffect(() => {
+    if (loadError && /not found/i.test(loadError)) onBack()
+  }, [loadError]) // eslint-disable-line react-hooks/exhaustive-deps
+  // Re-open progress if a job is still running (e.g. after switching tabs / refreshing).
+  useEffect(() => {
+    if (dep?.busy_job) setJob((cur) => cur || dep.busy_job)
+  }, [dep?.busy_job])
+  if (loadError && /not found/i.test(loadError)) {
+    return <div className="stack"><PageHeader title="Deployment" onBack={onBack} back="Deployments" />
+      <Card><Empty>This deployment was removed.</Empty></Card></div>
+  }
   if (!dep) {
     return <div className="stack"><PageHeader title="Deployment" onBack={onBack} back="Deployments" />
       <Card>{loadError ? <Msg error={loadError} /> : <Empty>Loading…</Empty>}</Card></div>
@@ -483,20 +560,20 @@ function DeploymentDetail({ id, onBack }) {
     run(async () => startJob((await api(`/api/deployments/${id}/pods/${encodeURIComponent(pod)}/action`, { method: 'POST', body: { action } })).job))
   }
   const locked = busy || !!dep.busy_job
-  const healthy = dep.pods.filter((p) => p.status?.state === 'running' && p.status?.health !== 'unhealthy').length
+  const pods = placedPods(dep.pods)
+  const healthy = pods.filter((p) => p.status?.state === 'running' && p.status?.health !== 'unhealthy').length
+  const nodeNames = [...new Set(pods.map((p) => p.node).filter(Boolean))].join(', ')
 
   return (
     <div className="stack">
       <PageHeader onBack={onBack} back="Deployments"
         title={<>{dep.name} <Badge value={dep.state} /></>}
-        description={`${dep.software_name} ${dep.version} · ${healthy} of ${dep.pods.length} pods running · updated ${fmtTime(dep.updated_at)}`}
+        description={`${dep.software_name} ${dep.version}${dep.prev_version ? ` · was ${dep.prev_version}` : ''} · ${healthy} of ${pods.length} running`}
         actions={can('operator') && <>
-          <div className="btn-group">
-            <button disabled={locked} onClick={() => act('start')}><Play size={15} /> Start</button>
-            <button disabled={locked} onClick={() => act('stop')}><Square size={15} /> Stop</button>
-            <button disabled={locked} onClick={() => act('restart')}><RotateCw size={15} /> Restart</button>
-          </div>
-          <button className="primary" disabled={locked} onClick={() => setModal('update')}><Upload size={15} /> Update</button>
+          <button className="primary" disabled={locked} onClick={() => act('start')}><Play size={15} /> Start</button>
+          <button className="danger" disabled={locked} onClick={() => act('stop')}><Square size={15} /> Stop</button>
+          <button className="ghost" disabled={locked} onClick={() => act('restart')}><RotateCw size={15} /> Restart</button>
+          <button disabled={locked} onClick={() => setModal('update')}><Upload size={15} /> Update</button>
           <Menu disabled={locked} items={[
             { label: dep.prev_version ? `Roll back to ${dep.prev_version}` : 'Roll back (no previous version)', icon: RotateCcw, disabled: !dep.prev_version,
               onClick: async () => {
@@ -509,8 +586,11 @@ function DeploymentDetail({ id, onBack }) {
           ]} />
         </>} />
 
-      {dep.busy_job && <Msg info={<>Job #{dep.busy_job} is running; actions are locked until it finishes. <a href="#"
+      {dep.busy_job && <Msg info={<>A job is running. Actions stay locked until it finishes. <a href="#"
         onClick={(e) => { e.preventDefault(); setJob(dep.busy_job) }}>View progress</a></>} />}
+      {!!dep.offline_nodes?.length && (
+        <Msg error={`Cannot reach agent on: ${dep.offline_nodes.join(', ')}. Start/Stop will fail until Nodes → Edit connection uses a reachable IP (same PC: 127.0.0.1).`} />
+      )}
       {dep.release_changes && (
         <Msg warnings={[<span key="rc">Release {dep.version} was re-uploaded ({fmtTime(dep.release_changes.uploaded_at)}) and differs from what is running here:{' '}
           {[['changed', 'changed'], ['added', 'added'], ['removed', 'removed']].filter(([k]) => dep.release_changes[k].length)
@@ -518,28 +598,29 @@ function DeploymentDetail({ id, onBack }) {
           {can('operator') && <button className="sm primary" disabled={locked} onClick={() => setModal('apply')}>Apply changes</button>}</span>]} />
       )}
 
-      <Card>
-        <div className="kv" style={{ marginBottom: 0 }}>
-          <div><b>Release</b> {dep.software_name} {dep.version}</div>
-          <div><b>Previous version</b> {dep.prev_version || '—'}</div>
-          <div><b>Alarm base path</b> <span className="mono small">{dep.alarm_base_path}</span></div>
-          <div><b>Nodes</b> {[...new Set(dep.pods.map((p) => p.node).filter(Boolean))].join(', ') || '—'}</div>
-        </div>
-      </Card>
+      {(nodeNames || dep.alarm_base_path) && (
+        <p className="lead">{nodeNames || 'No node assigned'}{dep.alarm_base_path ? ` · ${dep.alarm_base_path}` : ''}</p>
+      )}
 
-      <Card flush title="Pods" description="State and health are reported by the agent on each node.">
+      <Card flush title="Pods">
         <table className="tbl">
-          <thead><tr><th>Pod</th><th>Node</th><th>Port</th><th>State</th><th>Health</th><th>Version</th><th>Restarts</th><th>Started</th><th /></tr></thead>
-          <tbody>{dep.pods.map((p) => {
+          <thead><tr><th>Pod</th><th>Node</th><th>Port</th><th>State</th><th>Version</th><th>Restarts</th><th>Started</th><th /></tr></thead>
+          <tbody>{pods.map((p) => {
             const s = p.status || {}
+            const on = s.state === 'running' && s.health !== 'unhealthy' && !s.crashloop
+            const off = s.desired === 'stopped' || s.state === 'stopped' || s.state === 'exited'
+            const raw = s.crashloop ? 'Crash loop' : s.health === 'unhealthy' ? 'Unhealthy' : String(s.state || 'unknown').replace(/_/g, ' ')
+            const label = raw.charAt(0).toUpperCase() + raw.slice(1)
             return (
               <tr key={p.name}>
-                <td className="nowrap"><b>{p.name}</b>{s.crashloop && <> <Badge tone="bad">Crash loop</Badge></>}</td>
+                <td className="nowrap"><b>{p.name}</b></td>
                 <td className="nowrap">{p.node}<div className="sub mono">{p.node_ip}</div></td>
                 <td className="num">{p.port ?? '—'}</td>
-                <td className="nowrap"><Badge value={s.state || 'unknown'} />{s.desired === 'stopped' && <div className="sub">Stopped by user</div>}</td>
-                <td>{s.health ? <Badge value={s.health} /> : <span className="muted">—</span>}
-                  {s.health_output && <div className="sub bad-text" title={s.health_output}>{s.health_output.slice(0, 50)}</div>}</td>
+                <td className="nowrap">
+                  <span className={`presence ${on ? 'on' : off ? 'off' : 'wait'}`}><i />{label}</span>
+                  {s.desired === 'stopped' && s.state !== 'stopped' && <div className="sub">Stopped by you</div>}
+                  {s.health === 'unhealthy' && s.health_output && <div className="sub bad-text" title={s.health_output}>{s.health_output.slice(0, 80)}</div>}
+                </td>
                 <td>{s.version || '—'}</td>
                 <td className="num">{s.restart_count ?? 0}{s.oom_killed && <span className="bad-text small"> · OOM</span>}</td>
                 <td className="small nowrap">{s.started_at ? new Date(s.started_at).toLocaleString() : '—'}</td>
@@ -596,30 +677,32 @@ export default function Deployment() {
   }, [])
 
   if (view) return <DeploymentDetail id={view} onBack={() => open(null)} />
+  const listed = deps ? deps.filter(shownDeployment) : null
   return (
     <div className="stack">
       <PageHeader title="Deployments"
-        description="A deployment places the pods of one release on your nodes. Open one to start, stop, update or roll back."
+        description="Install a stored version on your computers, then start, stop, or update it."
         actions={can('operator') && !adding && <button className="primary" onClick={() => setAdding(true)}><Plus size={15} /> New deployment</button>} />
       {adding && <AddDeployment onDone={open} onCancel={() => setAdding(false)} />}
-      <Card flush title="All deployments">
+      <Card flush>
         <Msg error={loadError} />
-        {!deps?.length ? <Empty title={deps ? 'No deployments yet' : 'Loading…'}
-          action={deps && can('operator') && !adding && <button className="primary" onClick={() => setAdding(true)}><Plus size={15} /> New deployment</button>}>
-          {deps ? 'Create one from a stored release.' : ''}</Empty> : (
-          <Pager rows={deps}>{(rows) => (
+        {!listed?.length ? <Empty title={listed ? 'No deployments yet' : 'Loading…'}
+          action={listed && can('operator') && !adding && <button className="primary" onClick={() => setAdding(true)}><Plus size={15} /> New deployment</button>}>
+          {listed ? 'Create one from a stored release.' : ''}</Empty> : (
+          <Pager rows={listed}>{(rows) => (
             <table className="tbl hover">
               <thead><tr><th>Name</th><th>Release</th><th>Nodes</th><th>Pods</th><th>State</th><th>Updated</th></tr></thead>
               <tbody>{rows.map((d) => {
-                const healthy = d.pods.filter((p) => p.status?.state === 'running' && p.status?.health !== 'unhealthy').length
+                const pods = placedPods(d.pods)
+                const healthy = pods.filter((p) => p.status?.state === 'running' && p.status?.health !== 'unhealthy').length
                 return (
                   <tr key={d.id} onClick={() => open(d.id)} tabIndex={0} onKeyDown={(e) => e.key === 'Enter' && open(d.id)}>
                     <td><b>{d.name}</b></td>
                     <td>{d.software_name}<div className="sub">{d.version}</div></td>
-                    <td>{[...new Set(d.pods.map((p) => p.node).filter(Boolean))].join(', ') || '—'}</td>
-                    <td><div style={{ width: 160 }}><Progress done={healthy} total={d.pods.length} label={`${healthy}/${d.pods.length} running`}
-                      tone={!d.pods.length ? '' : healthy === d.pods.length ? 'ok' : healthy ? 'warn' : 'bad'} /></div></td>
-                    <td><Badge value={d.state} />{d.busy_job && <div className="sub">Job #{d.busy_job}</div>}</td>
+                    <td>{[...new Set(pods.map((p) => p.node).filter(Boolean))].join(', ') || '—'}</td>
+                    <td><div style={{ width: 160 }}><Progress done={healthy} total={pods.length} label={`${healthy}/${pods.length} running`}
+                      tone={!pods.length ? '' : healthy === pods.length ? 'ok' : healthy ? 'warn' : 'bad'} /></div></td>
+                    <td><Badge value={d.state} />{d.busy_job && <div className="sub">In progress</div>}</td>
                     <td>{fmtTime(d.updated_at)}</td>
                   </tr>
                 )

@@ -10,11 +10,11 @@ import Logs from './pages/Logs.jsx'
 import Settings from './pages/Settings.jsx'
 
 const NAV = [
-  { path: '/dashboard/release', label: 'Releases', icon: Package, page: Release, group: 'Operate' },
-  { path: '/dashboard/deployment-map', label: 'Deployments', icon: Boxes, page: Deployment, group: 'Operate' },
-  { path: '/dashboard/nodes', label: 'Nodes', icon: Server, page: Nodes, group: 'Operate' },
-  { path: '/dashboard/logs', label: 'Logs', icon: FileText, page: Logs, group: 'Observe' },
-  { path: '/dashboard/settings', label: 'Settings', icon: Cog, page: Settings, group: 'Configure' },
+  { path: '/dashboard/release', label: 'Releases', icon: Package, page: Release, group: 'Setup' },
+  { path: '/dashboard/nodes', label: 'Nodes', icon: Server, page: Nodes, group: 'Setup' },
+  { path: '/dashboard/deployment-map', label: 'Deployments', icon: Boxes, page: Deployment, group: 'Run' },
+  { path: '/dashboard/logs', label: 'Logs', icon: FileText, page: Logs, group: 'Run' },
+  { path: '/dashboard/settings', label: 'Settings', icon: Cog, page: Settings, group: 'System' },
 ]
 
 function usePath() {
@@ -25,6 +25,20 @@ function usePath() {
     return () => window.removeEventListener('popstate', on)
   }, [])
   return path
+}
+
+function RunningJobs() {
+  const [jobs] = usePoll(() => api('/api/jobs?limit=20'), 4000)
+  const live = (jobs || []).filter((j) => j.status === 'running' || j.status === 'queued')
+  if (!live.length) return null
+  const j = live[0]
+  return (
+    <button className="job-pill" title="Install/update continues on the server even if you switch tabs"
+      onClick={() => navigate(j.deployment_id ? `/dashboard/deployment-map#${j.deployment_id}` : '/dashboard/deployment-map')}>
+      <span className="live-dot" />
+      Job #{j.id} {j.kind} · running
+    </button>
+  )
 }
 
 function Alerts() {
@@ -94,29 +108,22 @@ export default function App() {
   }
   const Page = item.page
   const signOut = () => { session.clear(); setMe(null); navigate('/login') }
-  const groups = [...new Set(NAV.map((n) => n.group))]
-
   return (
     <div className={`shell ${navOpen ? 'nav-open' : ''}`}>
       <aside className="side" aria-label="Main navigation">
         <div className="brand">
-          <div className="logo" aria-hidden="true">SM</div>
+          <div className="logo" aria-hidden="true">YM</div>
           <div>
-            <div className="brand-name">Software Manager</div>
-            <div className="brand-sub">Yellow Metal Platform</div>
+            <div className="brand-name">Yellow Metal</div>
+            <div className="brand-sub">Software Manager</div>
           </div>
         </div>
         <nav>
-          {groups.map((g) => (
-            <div key={g}>
-              <div className="nav-label">{g}</div>
-              {NAV.filter((n) => n.group === g).map((n) => (
-                <a key={n.path} href={n.path} className={item.path === n.path ? 'active' : ''} aria-current={item.path === n.path ? 'page' : undefined}
-                  onClick={(e) => { e.preventDefault(); navigate(n.path) }}>
-                  <n.icon size={16} /> {n.label}
-                </a>
-              ))}
-            </div>
+          {NAV.map((n) => (
+            <a key={n.path} href={n.path} className={item.path === n.path ? 'active' : ''} aria-current={item.path === n.path ? 'page' : undefined}
+              onClick={(e) => { e.preventDefault(); navigate(n.path) }}>
+              <n.icon size={16} /> {n.label}
+            </a>
           ))}
         </nav>
         <div className="side-foot">
@@ -126,20 +133,15 @@ export default function App() {
       <div className="scrim" onClick={() => setNavOpen(false)} />
       <main className="main">
         <header className="top">
-          <div className="row center gap" style={{ minWidth: 0 }}>
-            <button className="icon menu-toggle" aria-label="Open navigation" onClick={() => setNavOpen(true)}><MenuIcon size={18} /></button>
-            <nav className="crumbs" aria-label="Breadcrumb">
-              <span>{me.branch ? `Branch ${me.branch}` : 'Software Manager'}</span>
-              <span className="slash">/</span>
-              <b>{item.label}</b>
-            </nav>
-          </div>
+          <button className="icon menu-toggle" aria-label="Open navigation" onClick={() => setNavOpen(true)}><MenuIcon size={18} /></button>
+          <div className="grow" />
           <div className="row gap center">
+            <RunningJobs />
             <Alerts />
             <UserMenu me={me} onSignOut={signOut} />
           </div>
         </header>
-        <div className="content"><Page /></div>
+        <div className="content" key={item.path}><Page /></div>
       </main>
       <OverlayHost />
     </div>

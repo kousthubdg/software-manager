@@ -170,8 +170,8 @@ def _state_for(it: dict, loc: Optional[dict]) -> str:
         not remote or remote == releases.content_sha256(loc["manifest_sha256"], loc["resolved_json"]))
     if same:
         return loc["status"]
-    if loc["software_name"] == it.get("software_name") and loc["status"] == "downloaded" \
-            and float(it.get("uploaded_at") or 0) > float(loc["uploaded_at"] or 0):
+    # Different content for the same version → update (do not require newer uploaded_at).
+    if loc["software_name"] == it.get("software_name") and loc["status"] == "downloaded":
         return "update"
     return "conflict"
 

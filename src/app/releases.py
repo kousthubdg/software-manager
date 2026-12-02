@@ -142,6 +142,27 @@ def remote_md5(src: str) -> tuple[str, int]:
     return md5_file(p), p.stat().st_size
 
 
+_bash_checked = False
+_bash_path: Optional[str] = None
+
+
+def _bash_bin() -> Optional[str]:
+    """A bash that can actually run. Windows ships bash.exe as a WSL launcher; with no WSL it is on PATH and exits 1."""
+    global _bash_checked, _bash_path
+    if _bash_checked:
+        return _bash_path
+    _bash_checked = True
+    bash = shutil.which("bash")
+    if bash:
+        try:
+            probe = subprocess.run([bash, "-c", "exit 0"], capture_output=True, timeout=20)
+            if probe.returncode == 0:
+                _bash_path = bash
+        except (OSError, subprocess.TimeoutExpired):
+            _bash_path = None
+    return _bash_path
+
+
 def check_scripts_tar(path: Path) -> dict[str, Any]:
     """One compose template + one pre-start script; LF + bash -n; strict render; docker compose config."""
     out: dict[str, Any] = {"warnings": []}
@@ -169,9 +190,13 @@ def check_scripts_tar(path: Path) -> dict[str, Any]:
         raise ScanError(f"{pname} has CRLF line endings (must be LF)")
     if b"\r\n" in tpl:
         out["warnings"].append(f"{tname} has CRLF line endings")
-    p = subprocess.run(["bash", "-n"], input=pre, capture_output=True, timeout=60)
-    if p.returncode != 0:
-        raise ScanError(f"{pname} syntax error: {p.stderr.decode(errors='replace').strip()}")
+    bash = _bash_bin()
+    if not bash:
+        out["warnings"].append("bash is not usable on this host; pre_start.sh syntax was not checked")
+    else:
+        p = subprocess.run([bash, "-n"], input=pre, capture_output=True, timeout=60)
+        if p.returncode != 0:
+            raise ScanError(f"{pname} syntax error: {p.stderr.decode(errors='replace').strip()}")
     try:
         tpl_text = tpl.decode("utf-8")
     except UnicodeDecodeError:
@@ -639,8 +664,9 @@ def _import_local() -> list[dict]:
                 shutil.rmtree(d, ignore_errors=True)
                 done.append({"version": v, "result": "already here"})
                 continue
+            # Content hash wins over uploaded_at — USB rebuilds often keep the old release.json timestamp.
             if old and old["software_name"] == m.software_name and old["status"] == "downloaded" and \
-                    float(meta.get("uploaded_at") or 0) > float(old["uploaded_at"] or 0):
+                    content_sha256(old["manifest_sha256"], old["resolved_json"]) != new_content:
                 if not files.is_dir():
                     raise ScanError(f"{d}: files/ missing")
                 done.append({"version": v, "result": _replace_stored(v, old, meta, m, files)})
@@ -651,10 +677,18 @@ def _import_local() -> list[dict]:
                 done.append({"version": v, "result": f"skipped: version {v} already exists here ({old['software_name']}"
                                                      f"{', a newer copy is stored here' if old['status'] == 'downloaded' else ''})"})
                 continue
-            if not files.is_dir():
+            dest = RELEASES / v
+            moved = False
+            if files.is_dir():
+                # shutil.move into an existing directory nests the tree (store/<ver>/files/...) instead of replacing it.
+                if dest.exists():
+                    shutil.rmtree(dest)
+                if dest.exists():
+                    raise ScanError(f"could not clear stored release {v} before import")
+                shutil.move(str(files), str(dest))
+                moved = True
+            elif not (dest.is_dir() and any(dest.iterdir())):
                 raise ScanError(f"{d}: files/ missing")
-            shutil.rmtree(RELEASES / v, ignore_errors=True)
-            shutil.move(str(files), str(RELEASES / v))
             now = time.time()
             try:
                 db.ex("INSERT INTO releases(version,software_name,description,manifest_text,manifest_sha256,"
@@ -665,7 +699,8 @@ def _import_local() -> list[dict]:
                       "downloaded", meta.get("scan_json") or "{}", "{}", meta.get("resolved_json") or "{}", now,
                       int(meta.get("revision") or 1))
             except Exception:
-                shutil.move(str(RELEASES / v), str(files))
+                if moved and dest.exists() and not files.exists():
+                    shutil.move(str(dest), str(files))
                 raise
             db.audit("system", "release_import", v, {"from": str(d)})
             shutil.rmtree(d, ignore_errors=True)
@@ -920,6 +955,22 @@ def scan(version: str) -> None:
     db.audit("system", "release_scan", version, {"ok": ok})
 
 
+def _swap_tree(tmp: Path, base: Path) -> None:
+    """Put tmp in place of base. The previous tree is renamed to `.{name}.replaced` first so a failed
+    rename, or a restart in the middle, can be put back by cleanup_partials instead of deleting it."""
+    keep = base.with_name(f".{base.name}.replaced")
+    shutil.rmtree(keep, ignore_errors=True)
+    if base.exists():
+        base.rename(keep)
+    try:
+        tmp.replace(base)
+    except Exception:
+        if keep.exists() and not base.exists():
+            keep.rename(base)
+        raise
+    shutil.rmtree(keep, ignore_errors=True)
+
+
 def download(version: str) -> None:
     r, m = load(version)
     scan_doc = json.loads(r["scan_json"] or "{}")
@@ -988,8 +1039,7 @@ def download(version: str) -> None:
             _progress(version, items=prog["items"])
         (tmp / "manifest.yml").write_text(r["manifest_text"])
         (tmp / "resolved.json").write_text(json.dumps(resolved, indent=1))
-        shutil.rmtree(base, ignore_errors=True)
-        tmp.replace(base)
+        _swap_tree(tmp, base)
         _set(version, status="downloaded", resolved_json=json.dumps(resolved))
         _progress(version, phase="download", current="", done=len(m.installers), total=len(m.installers))
         db.audit("system", "release_download", version, {"ok": True})

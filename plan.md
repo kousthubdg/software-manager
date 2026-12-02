@@ -15,9 +15,21 @@ Four programs, each its own folder, its own Docker image and its own release pac
 | **Software Manager** | `software-manager` | 2999 (HTTPS) | one node per site (the "manager node") | Web UI + API. Release uploader, release store, prerequisites packages, nodes, deployments, logs, settings. State in SQLite. |
 | **sm-agent** | `sm-agent` | 2997 (HTTPS) | **every** node | The Docker work on its node: load the image, unpack scripts, run `pre_start.sh`, render the compose file, `docker compose up / stop / down`, health, restart crashed containers, ship logs. |
 | **sm-logger** | `sm-logger` | 2998 | manager node | Logs from all agents, stored per day (gzip); search, tail, download. |
-| **docker-registry** | `docker-registry` | 5000 (HTTPS + login) | build / central host | Holds the service images. Needed only where releases are **uploaded**, not at sites. |
+| **docker-registry** | `docker-registry` | 5000 (HTTPS + login) | **office / build PC only** | Holds the service images. Needed only where releases are **uploaded**. Do **not** run `registry:2` on every branch. |
 
 Ports, paths, user ids, URLs and the platform are **defaults in `.env`** (section 8).
+
+### Office PC vs branch (final topology)
+
+| Role | Host | Runs | Job |
+| --- | --- | --- | --- |
+| **Office** | Build / office PC | registry `:5000` + Software Manager `:2999` | Upload releases, store image tars, publish **Release catalog**, build USB packages |
+| **Branch** | Site manager node (+ agents on other nodes) | Software Manager + SQLite + sm-agent + sm-logger | First install from USB; later releases via catalog (LAN/VPN) or small USB; Install / Update / Start / Stop / Restart / Rollback |
+
+- Branch identity for the catalog is a **branch key** (secret), not MAC address.
+- Branches connect **outbound** to office `:2999` (same LAN IP, or WireGuard / Tailscale for remote). Office does not dial into the branch.
+- No product dependency on Netlify, Vercel, or a lifelong-free public cloud host — only env URLs.
+- SQLite and Start/Stop stay **local on the branch** so the site keeps running when the office PC is offline.
 
 Same roles as the company system in `SBI_POC_Release_And_Install.md`:
 
@@ -36,29 +48,14 @@ Same roles as the company system in `SBI_POC_Release_And_Install.md`:
 ## 2. The whole flow
 
 ```text
- ENGINEERS                      SOFTWARE MANAGER (central)                    SITE (may have no network)
- ─────────                      ──────────────────────────                    ──────────────────────────
- build images, push to          Release > Release Uploader
- the registry                     pick V1.0.0 from the release path
-                                  > Upload
- put in the RELEASE PATH          1. check: every image tag in the registry,
- (reference, never changed          every scripts tar, every datafile
-  by Software Manager):           2. store in the RELEASE STORE:
-  V1.0.0/                            scripts tar + image tar (saved from the
-    upload_releaseinfo_*.yml         registry) + datafile per service
-    <svc>/<svc>_scripts.tar
-  pre_requisite_installer/      Release > Prerequisites package
-    1.0.0/sm_pre_requisites.tar   pick prerequisites + tick releases
-                                  > Build package > Download  ───────────►  tar -xf <package>.tar
-                                                                            sudo bash prereq.sh --manager ...
-                                                                            (other nodes: --manager-ip ...)
-                                                                                 │
-                                                                            Software Manager starts with the
-                                                                            packaged releases already stored
-                                                                                 │
-                                                                            Nodes > Add Node
-                                                                            Deployment > pick release in dropdown
-                                                                            > Install > Start / Stop / Update ...
+ OFFICE PC (registry :5000 + SM :2999 catalog)          BRANCH (local SM + SQLite + agents)
+ ─────────────────────────────────────────────          ───────────────────────────────────
+ build / push images → Release Uploader → store         First: USB full prereq → prereq.sh --manager
+ Release catalog publish + branch key                     (optional --office-url / --office-key-file)
+ Prerequisites package → USB / disk  ─────────────────►  Install / Start / Stop / Update / Rollback
+ Later: upload V1.0.1 → catalog (LAN/VPN)  ───────────►  poll / Check now → downloaded → Update
+        or small USB releases/<ver>/ only  ───────────►  import → Update (no full prereq redo)
+                                                         Office offline: Start/Stop still local
 ```
 
 ---
@@ -152,14 +149,20 @@ works without network.
 
 ### Step E2 — connected branches get new releases from the office by themselves
 
-Office: **Settings → Release catalog → Turn on publishing** gives a branch key (only its sha256 is kept). Branch:
-**Settings → Release catalog** = office address + branch key (+ optional office CA), or `prereq.sh --office-url
---office-key-file`. The branch polls `GET /api/catalog` every `SM_CENTRAL_POLL_SEC`; each new version is downloaded
-(`/api/catalog/<ver>/files`, `/file?path=`) into a hidden folder in `SM_IMPORT_DIR`, size + md5 checked against the
-office's `resolved.json`, then registered by the same import as a USB package → `downloaded` in every dropdown.
-Same version with different content = *conflict* (left alone). Install / Update stays a click on the Deployment page.
-Only the branch connects (to the office port), so branches behind NAT work. The USB package (Step D) stays for
-branches with no link.
+Office PC: **Settings → Release catalog → Turn on publishing** gives a **branch key** (only its sha256 is kept;
+prefer one key per branch; not MAC). Branch: **Settings → Release catalog** = **office catalog URL**
+`https://<office-ip>:2999` (Software Manager, **not** registry `:5000`) + branch key (+ optional office CA), or
+`prereq.sh --office-url --office-key-file` at first install. Reachability: same LAN → office LAN IP; remote →
+WireGuard / Tailscale (or similar); office PC must be on when downloads run. The branch polls `GET /api/catalog`
+every `SM_CENTRAL_POLL_SEC`; each new version is downloaded (`/api/catalog/<ver>/files`, `/file?path=`) into a
+hidden folder in `SM_IMPORT_DIR`, size + md5 checked against the office's `resolved.json`, then registered by the
+same import as a USB package → `downloaded` in every dropdown. Same version with different content = *conflict*
+(left alone). Install / Update stays a click on the Deployment page. Only the branch connects outbound to office
+`:2999` (NAT-friendly).
+
+**Later updates without full prereq reinstall:** online → catalog download then Deployment → Update; offline →
+small USB with only `releases/<new-ver>/` (or a package with that version ticked) then Update. Full `prereq.sh
+--manager` again is for first install or repairing SM itself (Step D / E).
 
 ### Step F — nodes
 
@@ -200,7 +203,7 @@ HOST_TZ` + `SMV_<KEY>` values from the UI. Template placeholders: `{{container_n
 | **Nodes** | health, per-service logs / inspect / values, prune old images |
 | **Deployment** | maps, install / start / stop / update / rollback / delete, jobs, backups |
 | **Logs** | search, live tail (viewer reads; operator / admin download), support bundle with secrets masked |
-| **Settings** | registries (host, login, CA), users and roles, audit, alerts, self-update |
+| **Settings** | registries (office upload only), Release catalog (office publish / branch catalog URL + branch key), users and roles, audit, alerts, self-update |
 
 Self-healing (agent): restarts stopped / unhealthy containers, crash-loop backoff + alert (MQTT if enabled),
 reconcile every `RECONCILE_SEC`.

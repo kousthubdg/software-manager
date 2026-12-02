@@ -23,9 +23,27 @@ export function usePoll(fn, ms, deps = []) {
     gen.current += 1
     if (!first.current) { setData(null); setError('') }
     first.current = false
-    load()
-    const t = ms ? setInterval(load, ms) : null
-    return () => { gen.current += 1; if (t) clearInterval(t) }
+    if (!ms) { load(); return () => { gen.current += 1 } }
+    // Recursive timeout (not setInterval): keeps polling in background tabs, and
+    // refreshes immediately when the tab is visible again. Jobs run on the server.
+    let stopped = false
+    let timer = null
+    const tick = async () => {
+      if (stopped) return
+      await load()
+      if (stopped) return
+      const delay = typeof document !== 'undefined' && document.hidden ? Math.max(ms, 4000) : ms
+      timer = setTimeout(tick, delay)
+    }
+    tick()
+    const onVis = () => { if (!document.hidden) load() }
+    document.addEventListener('visibilitychange', onVis)
+    return () => {
+      stopped = true
+      gen.current += 1
+      if (timer) clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVis)
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ms, ...deps])
   return [data, load, error, setData]
@@ -158,6 +176,15 @@ export function Field({ label, tag, hint, children }) {
       {children}
       {hint && <span className="hint">{hint}</span>}
     </label>
+  )
+}
+
+export function Callout({ children }) {
+  return (
+    <div className="callout" role="alert">
+      <span className="mark" aria-hidden="true"><AlertTriangle size={16} /></span>
+      <div><strong>{children}</strong></div>
+    </div>
   )
 }
 

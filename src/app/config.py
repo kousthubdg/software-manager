@@ -72,7 +72,24 @@ BUNDLES = Path(settings.sm_bundle_dir or AC / "data" / "bundles")
 IMPORTS = Path(settings.sm_import_dir or AC / "data" / "import")
 for _p in (STATE, RELEASES, BACKUPS, BUNDLES, IMPORTS):
     _p.mkdir(parents=True, exist_ok=True)
-STATIC = Path(os.getenv("SM_STATIC_DIR") or Path(__file__).resolve().parent.parent / "static")
+
+
+def _static_dir() -> Path:
+    """Bundled UI (image: /app/static). Source checkouts build to frontend/dist; SM_STATIC_DIR overrides both."""
+    env = os.getenv("SM_STATIC_DIR")
+    if env:
+        return Path(env)
+    root = Path(__file__).resolve().parent.parent
+    bundled = root / "static"
+    built = root / "frontend" / "dist"
+    if (bundled / "index.html").is_file() or (bundled / "assets").is_dir():
+        return bundled
+    if (built / "index.html").is_file():
+        return built
+    return bundled
+
+
+STATIC = _static_dir()
 
 
 def public_url() -> str:

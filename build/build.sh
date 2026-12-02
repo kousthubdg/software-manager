@@ -183,7 +183,7 @@ fi
 
 # Load docker image from tar
 echo "Loading image from tar: ${DATA_FILENAME}"
-docker load -i ${DATA_FILENAME}
+docker load -i ${DATA_FILENAME} || exit 1
 
 # Ensure env path
 echo "Creating env path folder: \$HOME/AlarmCenter/${MODULE_NAME}"
@@ -207,7 +207,7 @@ docker run -d \\
   --mount type=bind,source=/mnt,target=/mnt,readonly \\
   --user=\$(id -u):\$(id -g) \\
   --name ${MODULE_NAME} \\
-  ${IMAGE_NAME}:$VERSION
+  ${IMAGE_NAME}:$VERSION || exit 1
 
 echo "✅ ${MODULE_NAME} started (port ${HOST_PORT}). Env: \$HOME/AlarmCenter/${MODULE_NAME}/.env"
 EOL

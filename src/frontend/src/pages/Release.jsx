@@ -305,7 +305,7 @@ function AddRelease({ onPick, reloadList }) {
   const pending = (central?.available || []).filter((r) => r.state !== 'downloaded').length
   const [tab, setTab] = useState(() => (central?.url ? 'office' : 'path'))
   return (
-    <Card title="Add a release" description="Three ways to bring a release to this Software Manager. Each is checked, then stored here.">
+    <Card title="Add a release" description="From the release folder, the office, or a file.">
       <Tabs value={tab} onChange={setTab} items={[
         { id: 'path', label: 'Release path', icon: FolderOpen },
         { id: 'office', label: 'From the office', icon: Globe, count: pending },
@@ -413,7 +413,7 @@ export default function Release() {
   return (
     <div className="stack">
       <PageHeader title="Releases"
-        description="Bring releases to this Software Manager, check them and keep them ready to install. Installing happens on the Deployments page." />
+        description="Store a version here, then install it from Deployments." />
       <AddRelease onPick={pick} reloadList={reload} />
       <Card flush title="Stored releases" description="Click a release to see its services and checks.">
         <Msg error={listError} />

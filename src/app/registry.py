@@ -15,8 +15,8 @@ from typing import Optional
 import httpx
 
 from . import db
-from .config import STATE
-from .security import decrypt
+from .config import AC, STATE
+from .security import decrypt, encrypt
 
 ACCEPT = ", ".join([
     "application/vnd.oci.image.index.v1+json",
@@ -213,3 +213,35 @@ def save_image(host: str, repo: str, tag: str, ref: str, dest: Path, platform: s
 def ca_file(host: str) -> Optional[Path]:
     p = STATE / "ca" / (re.sub(r"[^A-Za-z0-9._-]", "_", host) + ".pem")
     return p if p.exists() else None
+
+
+def seed_local_registry() -> Optional[str]:
+    """First-boot: seed localhost:5000 (+ LAN) from co-located docker-registry data if SM has no registries."""
+    if db.q("SELECT host FROM registries LIMIT 1"):
+        return None
+    reg_root = AC.parent / "docker-registry" / "data"
+    ca_path = reg_root / "certs" / "ca.crt"
+    pw_path = reg_root / "auth" / "initial-password"
+    if not ca_path.is_file() or not pw_path.is_file():
+        return None
+    try:
+        ca = ca_path.read_text(encoding="utf-8").strip()
+        pw = pw_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not ca or not pw:
+        return None
+    hosts = ["localhost:5000", "127.0.0.1:5000"]
+    # Optional LAN alias from SYS_IP so Scan works when YML uses the NIC address
+    from .config import settings as _settings
+    lan = (_settings.sys_ip or "").strip()
+    if lan and lan not in ("127.0.0.1", "localhost", "0.0.0.0"):
+        hosts.append(f"{lan}:5000")
+    pw_enc = encrypt(pw)
+    for host in hosts:
+        db.ex(
+            "INSERT INTO registries(host,username,password_enc,ca_pem,insecure) VALUES(?,?,?,?,?) "
+            "ON CONFLICT(host) DO NOTHING",
+            host, "ym", pw_enc, ca, 0,
+        )
+    return ",".join(hosts)

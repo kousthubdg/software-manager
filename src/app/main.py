@@ -51,6 +51,9 @@ def _startup() -> None:
     releases.recover_reuploads()
     for x in releases.import_local():
         log.info("release import %s: %s", x["version"], x["result"])
+    seeded = registry.seed_local_registry()
+    if seeded:
+        log.info("seeded local registry credentials for %s", seeded)
     health.start_thread()
     central.start_thread()
 
@@ -448,6 +451,9 @@ def _node_out(n: dict) -> dict:
     out = {k: v for k, v in n.items() if k not in ("token_enc", "info_json", "pods_json")}
     out["info"] = json.loads(n.get("info_json") or "{}")
     out["pods"] = json.loads(n.get("pods_json") or "[]")
+    # A node that is online has reached the agent. Do not keep showing an old reachability error.
+    if out.get("status") == "online":
+        out["last_error"] = ""
     return out
 
 
@@ -501,23 +507,34 @@ def edit_node(nid: int, body: NodeBody, user: User = Depends(admin)) -> dict:
     tok = body.token or None
     probe = {**n, "ip": body.ip, "port": body.port, "token_enc": encrypt(tok) if tok else n["token_enc"]}
     try:
-        agents.call(probe, "GET", "/api/info", timeout=30)
+        info = agents.call(probe, "GET", "/api/info", timeout=30)
     except agents.AgentError as exc:
         raise HTTPException(422, f"cannot reach agent: {exc}")
+    if not isinstance(info, dict):
+        raise HTTPException(422, "unexpected reply from agent")
+    now = time.time()
     try:
-        db.ex("UPDATE nodes SET name=?, ip=?, port=?, token_enc=? WHERE id=?", body.name, body.ip, body.port,
-              probe["token_enc"], nid)
+        db.ex(
+            "UPDATE nodes SET name=?, ip=?, port=?, token_enc=?, status='online', last_seen=?, last_error='', info_json=? WHERE id=?",
+            body.name, body.ip, body.port, probe["token_enc"], now, json.dumps(info), nid,
+        )
     except sqlite3.IntegrityError:
         raise HTTPException(409, "a node with this IP and port already exists")
     db.audit(user.name, "node_edit", str(nid), {"ip": body.ip, "port": body.port, "token_changed": bool(tok)})
-    return {"ok": True}
+    return {"ok": True, "status": "online", "last_error": ""}
 
 
 @app.delete("/api/nodes/{nid}")
 def del_node(nid: int, user: User = Depends(admin)) -> dict:
     for d in db.q("SELECT name, map_json FROM deployments"):
         if nid in deploy.placement(json.loads(d["map_json"])).values():
-            raise HTTPException(409, f"node is used by deployment '{d['name']}'")
+            raise HTTPException(
+                409,
+                f"This node is used by deployment '{d['name']}'. "
+                f"Edit that deployment and move its services off this computer before removing the node. "
+                f"To fix an offline agent on this PC, choose Edit connection and set the IP to 127.0.0.1. "
+                f"Do not add a second node for the same PC.",
+            )
     db.ex("DELETE FROM nodes WHERE id=?", nid)
     db.audit(user.name, "node_delete", str(nid))
     return {"ok": True}
@@ -525,7 +542,11 @@ def del_node(nid: int, user: User = Depends(admin)) -> dict:
 
 @app.post("/api/nodes/{nid}/refresh")
 def refresh_node(nid: int, _: User = Depends(viewer)) -> dict:
-    health.poll_node(_node(nid), True)
+    n = _node(nid)
+    ok = health.poll_node(n, True)
+    if ok:
+        db.ex("UPDATE nodes SET status='online', last_error='' WHERE id=? AND ip=? AND port=?",
+              nid, n["ip"], n["port"])
     return _node_out(_node(nid))
 
 
@@ -604,8 +625,12 @@ def _dep_out(d: dict) -> dict:
         st = next((p for p in json.loads(n.get("pods_json") or "[]") if p["name"] == name), {})
         pods.append({"name": name, "node_id": nid, "node": n.get("name"), "node_ip": n.get("ip"),
                      "port": deploy.pod_port(name, resolved, mp), "status": st})
+    offline = sorted({n["name"] or n.get("ip") or f"node {nid}"
+                      for nid, n in ((pl.get(p), nodes.get(pl.get(p)) or {}) for p in names)
+                      if nid and (n.get("status") or "") != "online"})
     return {**{k: v for k, v in d.items() if k not in ("map_json", "installed_json")}, "map": mp, "pods": pods,
-            "busy_job": deploy.busy(d["id"]), "release_changes": deploy.pending_changes(d)}
+            "busy_job": deploy.busy(d["id"]), "release_changes": deploy.pending_changes(d),
+            "offline_nodes": offline}
 
 
 @app.get("/api/deployments")
@@ -1015,6 +1040,27 @@ def self_update(body: SelfUpdateBody, user: User = Depends(admin)) -> dict:
 
 
 # ------------------------------------------------------------------------------------------------- SPA
+
+# Windows registry maps .js → text/plain, and mimetypes.init() reloads that and drops add_type().
+# Browsers then refuse the SPA's ES modules. Force the type at the guess_type FileResponse calls.
+import mimetypes
+from starlette import responses as _starlette_responses
+
+_FORCE_MIME = {".js": "application/javascript", ".mjs": "application/javascript", ".css": "text/css",
+               ".wasm": "application/wasm"}
+for _ext, _typ in _FORCE_MIME.items():
+    mimetypes.add_type(_typ, _ext)
+
+
+def _guess_type(url, strict=True):
+    typ, enc = mimetypes.guess_type(url, strict)
+    ext = Path(str(url).split("?", 1)[0]).suffix.lower()
+    if ext in _FORCE_MIME and typ in (None, "text/plain"):
+        return _FORCE_MIME[ext], enc
+    return typ, enc
+
+
+_starlette_responses.guess_type = _guess_type
 
 if (STATIC / "assets").is_dir():
     app.mount("/assets", StaticFiles(directory=STATIC / "assets"), name="assets")

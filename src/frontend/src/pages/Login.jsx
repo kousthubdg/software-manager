@@ -23,12 +23,14 @@ export default function Login({ onLogin }) {
 
   return (
     <div className="login-bg">
+      <section className="login-hero" aria-label="Yellow Metal">
+        <div className="logo big" aria-hidden="true">YM</div>
+        <p className="eyebrow">Yellow Metal</p>
+        <h1>Software<br />Manager</h1>
+        <p className="lede">Install and run the services on this site.</p>
+      </section>
       <form className="login" onSubmit={submit}>
-        <div className="head">
-          <div className="logo big" aria-hidden="true">SM</div>
-          <h1>Sign in to Software Manager</h1>
-          <p className="muted">Yellow Metal Platform · branch deployment</p>
-        </div>
+        <p className="login-kicker">Sign in</p>
         <Field label="Username">
           <input value={username} onChange={(e) => setU(e.target.value)} autoComplete="username" />
         </Field>
@@ -37,8 +39,8 @@ export default function Login({ onLogin }) {
         </Field>
         <Msg error={error} />
         <button className="primary wide" disabled={busy || !username || !password}>{busy ? 'Signing in…' : 'Sign in'}</button>
-        <p className="note">First sign-in: the initial admin password is in the manager's state folder
-          (<code>initial-admin-password</code>) unless <code>SM_ADMIN_PASSWORD</code> was set.</p>
+        <p className="note">First sign-in uses the password written at install
+          (<code>initial-admin-password</code>).</p>
       </form>
     </div>
   )

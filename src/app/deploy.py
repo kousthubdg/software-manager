@@ -369,6 +369,28 @@ def _wait_for(pod: str) -> float:
     return settings.sm_heavy_wait_sec if pod in heavy_pods() else settings.sm_pod_wait_sec
 
 
+def _sync_node_pods(node_id: int) -> None:
+    """Refresh the cached pod list now, so the UI does not keep a deleted or stopped pod."""
+    try:
+        n = agents.node(node_id)
+        data = agents.call(n, "GET", "/api/pods", timeout=20)
+    except agents.AgentError as exc:
+        log.warning("pod list refresh for node %s failed: %s", node_id, exc)
+        return
+    if not isinstance(data, dict):
+        return
+    db.ex("UPDATE nodes SET pods_json=?, last_seen=?, status='online', last_error='' WHERE id=?",
+          json.dumps(data.get("pods") or []), time.time(), node_id)
+
+
+def _drop_cached_pods(node_id: int, names: set[str]) -> None:
+    row = db.one("SELECT pods_json FROM nodes WHERE id=?", node_id)
+    if not row or not names:
+        return
+    kept = [p for p in json.loads(row["pods_json"] or "[]") if p.get("name") not in names]
+    db.ex("UPDATE nodes SET pods_json=? WHERE id=?", json.dumps(kept), node_id)
+
+
 def exec_step(job: dict, step: dict) -> str:
     k = step["kind"]
     dep = _dep(job["deployment_id"])
@@ -378,7 +400,8 @@ def exec_step(job: dict, step: dict) -> str:
         info = agents.call(n, "GET", "/api/info", timeout=30)
         if not isinstance(info, dict):
             raise agents.AgentError(f"{n['name']}: unexpected /api/info reply")
-        db.ex("UPDATE nodes SET info_json=?, last_seen=?, status='online' WHERE id=?", json.dumps(info), time.time(), n["id"])
+        db.ex("UPDATE nodes SET info_json=?, last_seen=?, status='online', last_error='' WHERE id=?",
+              json.dumps(info), time.time(), n["id"])
         msgs = []
         if info.get("disk_free_gb", 0) < settings.sm_min_free_gb:
             raise agents.AgentError(f"{n['name']}: only {info.get('disk_free_gb', 0)} GB free "
@@ -411,7 +434,11 @@ def exec_step(job: dict, step: dict) -> str:
         return f"{step['pod']} healthy on {n['name']}"
     n = agents.node(step["node_id"]) if step.get("node_id") else None
     if k == "stop":
-        agents.call(n, "POST", f"/api/pods/{step['pod']}/stop", timeout=120)
+        try:
+            agents.call(n, "POST", f"/api/pods/{step['pod']}/stop", timeout=120)
+        except agents.AgentError as exc:
+            raise agents.AgentError(f"Stop failed for {step['pod']} on {n['name']}. {exc}", exc.status) from exc
+        _sync_node_pods(n["id"])
         return f"{step['pod']} stopped on {n['name']}"
     if k == "restart":
         res = agents.call(n, "POST", f"/api/pods/{step['pod']}/restart", json={"wait_sec": _wait_for(step["pod"])},
@@ -423,6 +450,8 @@ def exec_step(job: dict, step: dict) -> str:
         agents.call(n, "POST", f"/api/pods/{step['pod']}/down",
                     json={"remove_images": step.get("remove_images", False), "remove_data": step.get("remove_data", False)},
                     timeout=300)
+        _sync_node_pods(n["id"])
+        _drop_cached_pods(n["id"], {step["pod"]})
         return f"{step['pod']} removed from {n['name']}" + (" (data deleted)" if step.get("remove_data") else "")
     if k == "rollback":
         if step.get("if_release"):
@@ -501,6 +530,11 @@ def exec_step(job: dict, step: dict) -> str:
         if not dep:
             return "deployment already removed"
         if step.get("delete"):
+            pl = placement(json.loads(dep["map_json"]))
+            names = set(pl)
+            for nid in sorted(set(pl.values())):
+                _sync_node_pods(nid)
+                _drop_cached_pods(nid, names)
             db.ex("DELETE FROM deployments WHERE id=?", dep["id"])
             return "deployment removed"
         sets = step.get("set", {})
@@ -548,7 +582,8 @@ def run_job(job_id: int, resume: bool = False) -> None:
             _compensate(job_id, steps)
             _save_job(job_id, status="failed", finished_at=time.time(), steps_json=steps)
             if dep_id:
-                db.ex("UPDATE deployments SET state='running', updated_at=? WHERE id=?", time.time(), dep_id)
+                # Do not claim "running" after a failed map/update — pods may be half-moved.
+                db.ex("UPDATE deployments SET state='partial', updated_at=? WHERE id=?", time.time(), dep_id)
         elif failed:
             _save_job(job_id, status="failed", finished_at=time.time())
             if dep_id and db.one("SELECT 1 AS x FROM deployments WHERE id=?", dep_id):
@@ -746,12 +781,13 @@ def wf_apply_map(dep: dict, new_map: dict, user: str) -> int:
     old_pl, new_pl = placement(old_map), placement(new_map)
     moved = [p for p in new_pl if old_pl.get(p) != new_pl[p]]
     steps = _node_steps(new_map)
+    # Prepare+start on the target first so a failure leaves the old node still running.
     for p, n in _ordered(dep["version"], new_map):
         if p in moved:
-            if p in old_pl:
-                steps.append({"kind": "stop", "pod": p, "node_id": old_pl[p]})
-            steps.append({"kind": "prepare", "pod": p, "node_id": n, "version": dep["version"]})
-            steps.append({"kind": "start", "pod": p, "node_id": n, "version": dep["version"]})
+            steps.append({"kind": "prepare", "pod": p, "node_id": n, "version": dep["version"],
+                          "compensate": "down"})
+            steps.append({"kind": "start", "pod": p, "node_id": n, "version": dep["version"],
+                          "compensate": "down"})
     for p, n in _ordered(dep["version"], new_map):
         if p in moved:
             continue
@@ -759,9 +795,11 @@ def wf_apply_map(dep: dict, new_map: dict, user: str) -> int:
             steps.append({"kind": "start", "pod": p, "node_id": n, "version": dep["version"]})
     for p in moved:
         if p in old_pl:
+            steps.append({"kind": "stop", "pod": p, "node_id": old_pl[p]})
             steps.append({"kind": "down", "pod": p, "node_id": old_pl[p]})
     steps.append({"kind": "finalize", "set": {"map_json": json.dumps(new_map), "state": "running"}})
-    return create_job(dep["id"], "apply_map", steps, {"moved": moved, "map": new_map}, user)
+    return create_job(dep["id"], "apply_map", steps, {"moved": moved, "map": new_map}, user,
+                      dep_state="updating")
 
 
 def wf_delete(dep: dict, user: str, remove_data: bool) -> int:

@@ -113,17 +113,17 @@ function Catalog() {
   return (
     <>
       <Card title={<>Get releases from the office {state}</>}
-        description="For a branch: new releases uploaded at the office download here by themselves. Installing stays manual."
+        description="Branch only: catalog URL is this office Software Manager (port 2999), not the Docker registry (5000). Install / Update stay manual on Deployment."
         footer={!ro && <>
           {dirty && <span className="muted small grow">Unsaved changes</span>}
           <button className="primary" disabled={busy || !dirty} onClick={save}><Save size={15} /> Save and check</button>
         </>}>
-        <p className="lead">This branch asks the office every {Math.round(st.poll_sec / 60)} min over outbound HTTPS, so it works behind NAT
-          and through a VPN. Last check: {fmtTime(st.last_check)}.</p>
+        <p className="lead">This branch polls the office every {Math.round(st.poll_sec / 60)} min over outbound HTTPS (works behind NAT).
+          Same LAN: office LAN IP. Remote: WireGuard / Tailscale to the office PC. Last check: {fmtTime(st.last_check)}.</p>
         <div className="form-grid">
-          <Field label="Office address" hint="https://<office host or IP>:<port>">
+          <Field label="Office catalog URL" hint="https://office-ip:2999 — Software Manager catalog, not Docker registry :5000">
             <input disabled={ro} value={f.url} onChange={(e) => setF({ ...f, url: e.target.value })} placeholder="https://office-host:2999" /></Field>
-          <Field label="Branch key" tag={st.key_set ? 'set' : 'not set'} hint="Generated at the office under Settings → Release catalog">
+          <Field label="Branch key" tag={st.key_set ? 'set' : 'not set'} hint="Secret from the office (one key per branch preferred). Not a MAC address.">
             <input disabled={ro} type="password" placeholder={st.key_set ? 'Unchanged' : 'Paste the key'} value={f.key}
               onChange={(e) => setF({ ...f, key: e.target.value })} autoComplete="new-password" /></Field>
         </div>
@@ -136,11 +136,11 @@ function Catalog() {
       </Card>
       {!ro && (
         <Card title={<>Publish releases to branches {st.catalog_enabled ? <Badge value="on" tone="ok">On</Badge> : <Badge value="off" tone="muted">Off</Badge>}</>}
-          description="For the office: branches with this address and the branch key receive every stored release.">
-          <p className="lead">Generating a new key replaces the old one, and every branch then needs the new key.</p>
+          description="Office PC only: turn this on so branches with your catalog URL and a branch key can download stored releases. Keep registry settings separate (above/below).">
+          <p className="lead">Prefer one branch key per site. Generating a new key replaces the old one — every branch still using the previous key must be updated.</p>
           <div className="row gap wrap">
             <button className={st.catalog_enabled ? '' : 'primary'} disabled={busy} onClick={async () => {
-              if (st.catalog_enabled && !await confirmDialog({ title: 'Replace the branch key?', message: 'Branches using the current key stop receiving releases until they get the new one.', confirmLabel: 'Generate new key', danger: true })) return
+              if (st.catalog_enabled && !await confirmDialog({ title: 'Replace the branch key?', message: 'Branches using the current key stop receiving releases until they get the new one. Prefer one key per branch when you can.', confirmLabel: 'Generate new key', danger: true })) return
               run(async () => { setError(''); setNewKey((await api('/api/catalog/key', { method: 'POST' })).key); reload() })
             }}><KeyRound size={15} /> {st.catalog_enabled ? 'Generate new branch key' : 'Turn on publishing'}</button>
             {st.catalog_enabled && <button className="danger" disabled={busy} onClick={async () => {
@@ -150,7 +150,7 @@ function Catalog() {
           </div>
           {newKey && (
             <div className="mt">
-              <Field label="Branch key" hint="Shown only once. Enter it in each branch under Settings → Release catalog.">
+              <Field label="Branch key" hint="Shown only once. Give it to one branch (Settings → Release catalog). Not a MAC address.">
                 <div className="secret-box"><code>{newKey}</code><CopyButton text={newKey} /></div>
               </Field>
             </div>
